@@ -8,6 +8,7 @@ Documents are joined with EOS; every position is a training target.
 Chat markers and assistant-only masking belong to phase 2 (SFT), not here.
 """
 import argparse
+import itertools
 import json
 import os
 import random
@@ -38,8 +39,10 @@ SOURCES = [
      "config": "sample-10BT", "field": "text", "budget": 2_100_000_000},
     {"name": "cosmopedia-v2", "repo": "HuggingFaceTB/smollm-corpus",
      "config": "cosmopedia-v2", "field": "text", "budget": 600_000_000},
-    {"name": "python-edu", "repo": "HuggingFaceTB/smollm-corpus",
-     "config": "python-edu", "field": "text", "budget": 300_000_000},
+    # The official smollm-corpus python-edu config stores only SWH blob metadata
+    # (no text column); this mirror carries the same blob_ids with the file text.
+    {"name": "python-edu", "repo": "Avelina/python-edu-cleaned",
+     "config": "default", "field": "text", "budget": 300_000_000},
 ]
 
 CHUNK_TOKENS = 4_000_000     # flush every ~4M tokens: 16MB ids buffer, bounded RAM
@@ -134,7 +137,19 @@ def open_stream(src, skip):
     ds = load_dataset(src["repo"], name=src["config"], split="train", streaming=True)
     if skip:
         ds = ds.skip(skip)
-    return iter(ds)
+    it = iter(ds)
+    # A missing text column used to stream every row and keep none, so a whole
+    # source vanished without an error. Check the first row before consuming it.
+    first = next(it, None)
+    if first is None:
+        return iter(())
+    if src["field"] not in first:
+        cols = ", ".join(first)
+        raise SystemExit(
+            f"[{src['name']}] {src['repo']} [{src['config']}] has no '{src['field']}' "
+            f"column (columns: {cols}). Point SOURCES at a config that ships the text."
+        )
+    return itertools.chain([first], it)
 
 
 def train_tokenizer(corpus_path, out_dir, vocab_size):
@@ -238,7 +253,6 @@ def main():
                     got += 1
                     if got >= want:
                         break
-                state["sources"][src["name"]]["docs"] += got
         print(f"[tok] training SentencePiece on {len(buffered)} documents...")
         model_file = train_tokenizer(corpus_path, out, args.vocab_size)
         tok = Tokenizer(model_file)
@@ -257,7 +271,8 @@ def main():
         st[split] += len(ids)
 
     # Documents buffered for tokenizer training are real data: tokenize them
-    # first so they are not downloaded twice or silently dropped.
+    # first so they are not downloaded twice or silently dropped. consume()
+    # counts them once; the stream then resumes after exactly those documents.
     for name, text in buffered:
         consume(name, text)
     buffered.clear()

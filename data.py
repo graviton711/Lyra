@@ -224,6 +224,15 @@ def main():
     print(f"  output           {out.resolve()}")
     print("=" * 72)
 
+    # An older run of the official python-edu config streamed rows that had no
+    # text column: it recorded documents and no tokens, so the cursor would skip
+    # the whole text-bearing source. That source contributed nothing, so start
+    # it over, as with any source saved at zero tokens.
+    for name, st in state["sources"].items():
+        if st["docs"] and not (st["train"] or st["val"]):
+            print(f"[data] {name}: saved documents but no tokens; restarting it")
+            st["docs"] = 0
+
     writers = {
         "train": BinWriter(out / "train_ids.bin", out / "train_mask.bin",
                            sum(v["train"] for v in state["sources"].values()),
@@ -235,11 +244,13 @@ def main():
 
     tok = None
     buffered = []
+    skipped = {}
     if state["tokenizer_ready"]:
         tok = Tokenizer(tok_path)
         print(f"[tok] reusing {tok_path} (vocab {tok.vocab_size})")
     else:
         print(f"[tok] buffering {TOK_SAMPLE_DOCS} documents to train the tokenizer...")
+        skipped = {s["name"]: 0 for s in sources}
         with open(corpus_path, "w", encoding="utf-8") as cf:
             for src in sources:
                 want = TOK_SAMPLE_DOCS // len(sources)
@@ -247,6 +258,7 @@ def main():
                 for row in open_stream(src, 0):
                     text = (row.get(src["field"]) or "").strip()
                     if len(text) < MIN_DOC_CHARS:
+                        skipped[src["name"]] += 1
                         continue
                     cf.write(text[:TOK_SAMPLE_CHARS].replace("\n", " ") + "\n")
                     buffered.append((src["name"], text))
@@ -276,6 +288,10 @@ def main():
     for name, text in buffered:
         consume(name, text)
     buffered.clear()
+    # The sample loop read rows it did not keep; the cursor counts raw rows, so
+    # add them or the stream replays those rows into the token files.
+    for name, rows in skipped.items():
+        state["sources"][name]["docs"] += rows
     for w in writers.values():
         w.flush()
     save_state(state_path, state)
